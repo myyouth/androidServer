@@ -10,6 +10,8 @@
 
 重新核算、反结账、权限变更等会阻止旧存档直读。历史存档保留当时的物料名称、仓库名称和来源说明。结账后修改基础资料或补录源单且没有改变核算批次时，要看最新内容可勾选「重新取数并更新存档」，完成后再取消。刷新只更新本次条件，其他期间范围或汇总模式各自独立。
 
+物料或成本调整单的已有扩展更新时，系统会识别随同变化的主版本。只有基础对象版本、权限和核算记录均保持一致时，才尝试使用当前权限重新生成来源查询，逐项比对存档值。系统再次检查依赖对象和权限后，仅更新原存档的模型版本记录，保留原金额、来源追溯和基础资料时点。下次相同查询可直接读取。复核失败会走原取数流程。
+
 ## 升级与回退
 
 本次只变更报表服务插件 MFDZ_CostRestoreRpt / SysReportServicePlugins / MFDZ_CostRestoreService 及过滤对象 MFDZ_CostRestoreFilter 的勾选项。使用报表已有的 MFDZ_CR_ResultSet、ResultMonth、ResultRow、ResultTrace、ResultQuery 及来源存档表。无需变更账务表、凭证、权限、菜单或数据库结构。
@@ -29,6 +31,6 @@ python3 -m unittest discover -s tests
 python3 tools/stage_archive.py live-backup staged previous-service.py
 ```
 
-导入前复核最新版本和签出状态。先发布过滤对象，再发布服务插件，重新导出核对插件、过滤控件、版本和权限注册。关闭旧报表页重新进入。用同一用户及条件连查两次，记录行数、金额、耗时和追溯表 result-cache 中的 archive_hit、validated_queries、archived_utc。有效直读应为 archive_hit=true 且 validated_queries=0。
+导入前复核最新版本和签出状态。先发布服务插件，确认旧任务已完成后再发布过滤对象，重新导出核对插件、过滤控件、版本和权限注册。关闭旧报表页重新进入。用同一用户及条件连查两次，记录行数、金额、耗时和追溯表 result-cache 中的 archive_hit、validated_queries、archived_utc。有效直读应为 archive_hit=true 且 validated_queries=0。扩展更新后的单次来源复核可通过 archive_revalidated=true 识别。
 
 需要回退时，先核对没有后续编辑，使用本次发布前从目标数据中心导出的版本还原报表服务，再还原过滤对象，重新导出核对。不删除任何历史结果。此前保存的本地参考副本不能替代现场备份。

@@ -186,6 +186,89 @@ class ArchiveTests(unittest.TestCase):
         self.snapshot = None
         self.assert_rejected()
 
+    def change_extension(self):
+        scope = dict(forms=['stock', 'bd_material', 'mfdz_costrestorefilter'],
+                     permissions=['stock', 'bd_material'],
+                     metadata=['stock', 'bd_material', 'mfdz_costrestorefilter', 'material-extension'])
+        for record, version in [(self.old, '11'), (self.current, '12')]:
+            record['dependency_scope'] = copy.deepcopy(scope)
+            record['metadata'].extend([dict(fid='BD_MATERIAL', fversion='7', fmainversion=version),
+                                       dict(fid='material-extension', fversion=version, fmainversion=version)])
+        def validate(identity, progress, prepare, fresh):
+            self.assertEqual((identity, prepare, fresh), ('stored', False, True))
+            self.calls.append('fresh')
+            progress.result_stats['validated_queries'] = 115
+            return True
+        self.env['_result_replay'] = validate
+
+    def test_inherited_edit_validates_once_then_reads_directly(self):
+        self.change_extension()
+        self.mark.result_dependency_scope = self.old['dependency_scope']
+        self.assertTrue(self.read())
+        self.assertEqual(self.calls, ['archive', 'fresh', 'archive'])
+        self.assertTrue(self.mark.result_stats['archive_revalidated'])
+        self.assertEqual(self.mark.result_stats['validated_queries'], 115)
+        self.assertFalse(hasattr(self.mark, 'result_dependency_scope'))
+        self.assertEqual(json.loads(self.upgrade['prior']), self.old)
+        self.old = json.loads(self.upgrade['checkpoint'])
+        self.assertEqual(self.old['reference_version'], 'v1')
+        self.assertEqual(self.old['reference_cutoff'], 'date')
+        self.calls.clear()
+        self.assertTrue(self.read())
+        self.assertEqual(self.calls, ['archive'])
+        self.assertEqual(self.mark.result_stats['validated_queries'], 0)
+
+    def test_inherited_edit_never_exempts_a_changed_dependency_or_permission(self):
+        self.change_extension()
+        def denied(current, accesses=None):
+            self.assertFalse(result_cache.result_archive_extension_change(self.old, current, accesses or self.access))
+        for field in ('grants', 'roles', 'orgs', 'batches', 'cost_runs'):
+            denied(dict(self.current, **{field: []}))
+        denied(dict(self.current, fields=['private']))
+        denied(self.current, self.access + [dict(form_id='material-extension')])
+        denied(dict(self.current, metadata=self.current['metadata'][:-1]))
+        denied(dict(self.current, metadata=self.current['metadata'] + [dict(fid='new')]))
+        denied(dict(self.current, dependency_scope=None))
+        for index, key in [(0, 'fmainversion'), (2, 'fversion'), (2, 'fmainversion'), (3, 'fversion')]:
+            changed = copy.deepcopy(self.current)
+            changed['metadata'][index][key] = '13'
+            denied(changed)
+        self.snapshot = None
+        self.assert_rejected()
+        self.assertNotIn('fresh', self.calls)
+
+    def test_failed_or_incomplete_revalidation_keeps_original_archive(self):
+        self.change_extension()
+        for value in (False, True):
+            self.env['_result_replay'] = lambda *a: value
+            self.assert_rejected()
+            self.assertFalse(hasattr(self, 'upgrade'))
+
+    def test_revalidation_rechecks_both_model_and_access_changes(self):
+        self.change_extension()
+        def check(last, progress, previous=None, archive=False):
+            if not archive:
+                return self.old
+            return self.current if previous else dict(self.current, fields=['new'])
+        self.env['_result_checkpoint'] = check
+        self.assert_rejected()
+        self.assertFalse(hasattr(self, 'upgrade'))
+        self.env['_result_checkpoint'] = self.check
+        snapshots = iter([self.access, None])
+        self.env['_result_access_snapshot'] = lambda entries: next(snapshots)
+        self.assert_rejected()
+        self.assertFalse(hasattr(self, 'upgrade'))
+
+    def test_model_recheck_cannot_use_a_saved_sql_plan(self):
+        record = dict(fqseq='0', frequest='{"kind":"unknown","query":{}}')
+        class GenericList:
+            def __getitem__(self, key):
+                return list
+        self.env.update(_ledger_replay=lambda *a: self.fail('old native plan was called'),
+                        _history_sql=lambda *a: [record], List=GenericList(), SqlParam=object)
+        native_methods(['_result_replay'], self.env)
+        self.assertFalse(self.env['_result_replay']('stored', self.mark, False, True))
+
     def test_running_cost_or_dynamic_rules_reject_after_copy(self):
         self.current = None
         self.assert_rejected()

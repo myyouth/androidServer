@@ -82,7 +82,7 @@
 
 
  def result_period(value):
-@@ -56,3 +55,49 @@
+@@ -56,3 +55,93 @@
          if decimal(row['FOPEN' + suffix]) + decimal(row['FIN' + suffix]) - decimal(row['FOUT' + suffix]) != decimal(row['FCLOSE' + suffix]):
              return False
      return True
@@ -132,19 +132,64 @@
 +                             if row['fid'].lower() != 'mfdz_costrestorefilter']
 +        return value
 +    return result_checkpoint_same(normalized(previous), normalized(current))
++
++
++def result_archive_extension_change(previous, current, accesses):
++    """Recognize inherited material/adjustment changes for a fresh source check.
++
++    This is never sufficient for a cache hit. Only the two checked model
++    families may advance, with their base version and permissions intact.
++    Other changes, including an unexplained main version, require a rebuild.
++    """
++    if not previous or not current or not accesses:
++        return False
++    scope = current.get('dependency_scope')
++    if not scope or not all(scope.get(key) for key in ('forms', 'metadata', 'permissions')):
++        return False
++    prior = result_checkpoint_scoped(previous, scope)
++    if not result_archive_same(prior, dict(current, metadata=prior['metadata'])):
++        return False
++    models = set(scope['metadata'])
++    roots = set(scope['forms'])
++    protected = roots | set(scope['permissions']) | set(a['form_id'].lower() for a in accesses)
++    old = dict((row['fid'].lower(), row) for row in prior['metadata'])
++    new = dict((row['fid'].lower(), row) for row in current['metadata'])
++    if (not roots.issubset(models) or set(old) != models or set(new) != models or
++            len(models) != len(prior['metadata']) or len(models) != len(current['metadata'])):
++        return False
++    base_changes, extensions, propagated = set(), set(), set()
++    for key in models:
++        left, right = old[key], new[key]
++        if left == right or key == 'mfdz_costrestorefilter':
++            continue
++        pair = (left.get('fmainversion'), right.get('fmainversion'))
++        if (not all(pair) or pair[0] == pair[1] or not left.get('fversion') or not right.get('fversion')
++                or dict(left, fmainversion=pair[1], fversion=right['fversion']) != right):
++            return False
++        propagated.add(pair)
++        if left['fversion'] != right['fversion']:
++            if key in protected or right['fversion'] != pair[1]:
++                return False
++            extensions.add(pair)
++        elif key in roots:
++            if key not in ('bd_material', 'hs_adjustmentbill'):
++                return False
++            base_changes.add(pair)
++    return bool(extensions) and extensions == base_changes == propagated
 --- a/report/result_native.py
 +++ b/report/result_native.py
-@@ -3,7 +3,8 @@
+@@ -3,7 +3,9 @@
  try:
      RESULT_FORMAT
  except NameError:
 -    from result_cache import RESULT_FORMAT, result_period, result_manifest_valid, result_checkpoint_same
 +    from result_cache import (RESULT_FORMAT, result_period, result_manifest_valid, result_checkpoint_same,
-+                              result_archive_eligible, result_archive_same, result_checkpoint_scoped)
++                              result_archive_eligible, result_archive_same, result_checkpoint_scoped,
++                              result_archive_extension_change)
 
  from System.IO import StringWriter
  from System.Data import XmlWriteMode
-@@ -106,7 +107,7 @@
+@@ -106,7 +108,7 @@
      return current
 
 
@@ -153,7 +198,7 @@
      checkpoint_timer = Stopwatch.StartNew()
      values = {'user': this.Context.UserId, 'last': last}
      if _history_sql('''SELECT TOP 1 1 HasDataRule FROM T_SEC_FUNCPERMISSION p
-@@ -170,15 +171,17 @@
+@@ -170,15 +172,17 @@
          return None
      if any(not row.get('fendtime') for row in result['cost_runs']):
          return None
@@ -180,7 +225,27 @@
      if scope is not None:
          result['dependency_scope'] = dict(forms=scope['forms'], metadata=sorted(row['fid'].lower() for row in result['metadata']),
                                          permissions=scope['permissions'])
-@@ -387,6 +390,16 @@
+@@ -307,7 +311,7 @@
+     return True
+
+
+-def _result_replay(set_id, progress, prepare_ledger=True):
++def _result_replay(set_id, progress, prepare_ledger=True, fresh_plans=False):
+     """Batch native permission-built SELECTs without changing their scopes.
+
+     Values still undergo the original exact typed XML comparison. Unsupported
+@@ -320,7 +324,9 @@
+         total = len(descriptors)
+         if any(int(record['fqseq']) != index for index, record in enumerate(descriptors)):
+             return False
+-        ledger_checked = _ledger_replay(set_id, descriptors, progress, prepare_ledger)
++        # A changed model may produce different native permission SQL. Never
++        # use saved plans (even a complete saved batch) for that comparison.
++        ledger_checked = set() if fresh_plans else _ledger_replay(set_id, descriptors, progress, prepare_ledger)
+         descriptors = [record for record in descriptors if int(record['fqseq']) not in ledger_checked]
+         for offset in range(0, len(descriptors), 4):
+             batch = descriptors[offset:offset + 4]
+@@ -387,6 +393,16 @@
                   {'kind': kind, 'payload': _origin_json(value)}, True)
 
 
@@ -197,7 +262,7 @@
  def _result_read_candidate(candidate, before, name, requested, progress):
      identity = candidate['fid']
      accesses = _history_decode(candidate['faccess'])
-@@ -413,41 +426,61 @@
+@@ -413,41 +429,81 @@
          _history_sql('''SELECT FSEQ,FMONTH,CASE WHEN FTYPE IN('request','history','timing') THEN 'cached-'+FTYPE ELSE FTYPE END FTYPE,
  FTRACE INTO [''' + name + '''_ORIGIN] FROM dbo.MFDZ_CR_ResultTrace WHERE FSETID=@id''', {'id': identity}, True)
          trace_created = True
@@ -211,28 +276,72 @@
 +        if candidate.get('archive'):
 +            progress('checking-archive-accounting-and-permissions')
 +            after = _result_checkpoint(requested[-1], progress, before, True)
-+            if not result_archive_same(before, after):
-+                return False
++            rechecked = not result_archive_same(before, after)
++            if rechecked:
++                if (int(candidate['fquerycount']) <= 0 or
++                        not result_archive_extension_change(before, after, accesses) or
++                        not history_same(accesses, _result_access_snapshot(accesses))):
+                     return False
+-                progress('rechecking-changed-master-data')
+-                if not _reference_unaffected(before['reference_version'], after['reference_version'],
+-                                             after['reference_cutoff'], candidate.get('reference_frames'), progress):
++                progress('rechecking-archive-source-models')
++                if (not _result_replay(identity, progress, False, True) or
++                        progress.result_stats.get('validated_queries') != int(candidate['fquerycount'])):
+                     return False
+-                candidate['reference_rechecked'] = True
+-                progress.result_stats['reference_change'] = 'outside-source-windows'
+-                progress.result_stats['reference_rechecks'] = progress.result_stats.get('reference_rechecks', 0) + 1
+-            permission_timer = Stopwatch.StartNew()
+-            current_access = _result_access_snapshot(accesses)
+-            progress.result_stats['permission_seconds'] = _text(permission_timer.Elapsed.TotalSeconds)
+-            if not history_same(accesses, current_access) or not _result_replay(identity, progress, candidate.get('prepare_ledger', True)):
++                # Discover dependencies again, including new lookups and
++                # permission objects, before accepting any metadata update.
++                if hasattr(progress, 'result_dependency_scope'):
++                    delattr(progress, 'result_dependency_scope')
++                verified = _result_checkpoint(requested[-1], progress, None, True)
++                if not result_archive_same(after, verified):
++                    return False
 +            if not history_same(accesses, _result_access_snapshot(accesses)):
-+                return False
+                 return False
+-            if (not candidate.get('reference_rechecked') or
+-                    _history_reference_version(after['reference_cutoff'], after['reference_version']) == after['reference_version']):
+-                break
+-            before = after
+-            progress.result_stats['reference_retry'] = True
 +            # A concurrent rebuild can publish while the private tables are
 +            # being copied. Only expose this snapshot if it is still current.
 +            latest = _history_sql(candidate['latest_sql'], candidate['lookup'])
 +            if not latest or latest[0]['fid'] != identity:
 +                return False
-+            if after.get('dependency_scope') and not before.get('dependency_scope'):
++            if rechecked or (after.get('dependency_scope') and not before.get('dependency_scope')):
 +                # Keep the original master-data cutoff, source version and
 +                # every applicable grant. Do not rebase a live checkpoint on
 +                # a historical read, even when a master was renamed.
 +                compact = result_checkpoint_scoped(before, after['dependency_scope'])
++                if rechecked:
++                    compact = dict(compact, metadata=after['metadata'])
 +                try:
 +                    _result_save_checkpoint(candidate, compact)
 +                    progress.result_stats['checkpoint_upgraded'] = True
 +                except Exception as error:
 +                    progress.result_stats['checkpoint_upgrade_error'] = _result_error(error)
-+            progress.result_stats.update(archive_hit=True, archived_utc=candidate['fsavedutc'],
-+                                         validated_queries=0, replay_mode='closed-period-archive')
-+        else:
++            progress.result_stats.update(archive_hit=True, archived_utc=candidate['fsavedutc'])
++            if rechecked:
++                progress.result_stats.update(archive_revalidated=True, replay_mode='archive-fresh-native-queries')
++            else:
++                progress.result_stats.update(validated_queries=0, replay_mode='closed-period-archive')
+         else:
+-            return False
+-        if candidate.get('reference_rechecked') or (candidate.get('upgrade_checkpoint') and before.get('dependency_scope')):
+-            # A concurrent request may have refreshed this checkpoint. Replace
+-            # only the exact version that was read and validated here.
+-            _history_sql('''UPDATE dbo.MFDZ_CR_ResultSet SET FCHECKPOINT=@checkpoint
+-WHERE FID=@id AND FSTATE='R' AND DATALENGTH(FCHECKPOINT)=DATALENGTH(@prior)
+-AND CONVERT(varbinary(max),FCHECKPOINT)=CONVERT(varbinary(max),@prior)''',
+-                         {'id': identity, 'checkpoint': _history_json(after), 'prior': candidate['fcheckpoint']}, True)
+-            progress.result_stats['checkpoint_upgraded'] = True
 +            progress('result-cache-final-validation')
 +            # The tables stay private while native permissions and source values
 +            # are replayed. Allow one fresh replay if master data changes again.
@@ -252,47 +361,21 @@
 +                current_access = _result_access_snapshot(accesses)
 +                progress.result_stats['permission_seconds'] = _text(permission_timer.Elapsed.TotalSeconds)
 +                if not history_same(accesses, current_access) or not _result_replay(identity, progress, candidate.get('prepare_ledger', True)):
-                     return False
--                progress('rechecking-changed-master-data')
--                if not _reference_unaffected(before['reference_version'], after['reference_version'],
--                                             after['reference_cutoff'], candidate.get('reference_frames'), progress):
--                    return False
--                candidate['reference_rechecked'] = True
--                progress.result_stats['reference_change'] = 'outside-source-windows'
--                progress.result_stats['reference_rechecks'] = progress.result_stats.get('reference_rechecks', 0) + 1
--            permission_timer = Stopwatch.StartNew()
--            current_access = _result_access_snapshot(accesses)
--            progress.result_stats['permission_seconds'] = _text(permission_timer.Elapsed.TotalSeconds)
--            if not history_same(accesses, current_access) or not _result_replay(identity, progress, candidate.get('prepare_ledger', True)):
++                    return False
 +                if (not candidate.get('reference_rechecked') or
 +                        _history_reference_version(after['reference_cutoff'], after['reference_version']) == after['reference_version']):
 +                    break
 +                before = after
 +                progress.result_stats['reference_retry'] = True
 +            else:
-                 return False
--            if (not candidate.get('reference_rechecked') or
--                    _history_reference_version(after['reference_cutoff'], after['reference_version']) == after['reference_version']):
--                break
--            before = after
--            progress.result_stats['reference_retry'] = True
--        else:
--            return False
--        if candidate.get('reference_rechecked') or (candidate.get('upgrade_checkpoint') and before.get('dependency_scope')):
--            # A concurrent request may have refreshed this checkpoint. Replace
--            # only the exact version that was read and validated here.
--            _history_sql('''UPDATE dbo.MFDZ_CR_ResultSet SET FCHECKPOINT=@checkpoint
--WHERE FID=@id AND FSTATE='R' AND DATALENGTH(FCHECKPOINT)=DATALENGTH(@prior)
--AND CONVERT(varbinary(max),FCHECKPOINT)=CONVERT(varbinary(max),@prior)''',
--                         {'id': identity, 'checkpoint': _history_json(after), 'prior': candidate['fcheckpoint']}, True)
--            progress.result_stats['checkpoint_upgraded'] = True
++                return False
 +            if candidate.get('reference_rechecked') or (candidate.get('upgrade_checkpoint') and before.get('dependency_scope')):
 +                _result_save_checkpoint(candidate, after)
 +                progress.result_stats['checkpoint_upgraded'] = True
          _origin_audit_tables[this] = name + '_ORIGIN'
          progress.result_stats.update(hit=True, set_id=identity, months=len(requested), rows=int(candidate['frowcount']),
                                       cached_trace_rows=int(candidate['ftracecount']), saved_months=0)
-@@ -497,38 +530,53 @@
+@@ -497,38 +553,53 @@
          if not tables:
              return False
          progress.result_stats['enabled'] = True
