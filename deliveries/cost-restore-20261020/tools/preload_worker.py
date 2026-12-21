@@ -198,6 +198,92 @@ def _preload_note(exc, phase):
     return (phase + ' ' + type(exc).__name__ + ' ' + ' '.join(frames[-4:]))[:180]
 
 
+def _preload_diagnostic(error, phase):
+    # Classify a propagated exception without logging query text, invoices,
+    # material names or session data. Only the plugin's call sites are retained.
+    message = _text(error)
+    group = type(error).__name__
+    for pattern, kind in ((u'超时|[Tt]imeout', 'timeout'), (u'死锁|deadlock', 'deadlock'),
+                          (u'退货单成本', 'return-cost'), (u'权限|不可见', 'access'),
+                          (u'拆卸依赖', 'disassembly'), ('Duplicate inventory', 'duplicates'),
+                          ('Transfer cost differs', 'transfer-cost'), ('Negative', 'reversal'),
+                          ('Multiple source links', 'links'), ('dependency cycle', 'cycle')):
+        if Regex.IsMatch(message, pattern):
+            group = kind
+            break
+    parts = [item.Value for item in Regex.Matches(message, r'[A-Za-z_][A-Za-z_0-9]{1,48}:[0-9]{1,5}(?=,|\])')]
+    return (phase + ' ' + group + ' ' + ','.join(parts[-4:]))[:200]
+
+
+def _preload_recover(filters, progress):
+    # Maintenance only: retry a previous failed month *between* the authenticated
+    # worker's one-row probes. No interactive query starts recovery. An atomic
+    # claim permits one attempt per failure, without restarting the parent job.
+    try:
+        if (HttpContext.Current is not None or
+                not getattr(progress, 'result_stats', {}).get('archive_hit') or
+                getattr(filters, 'EndRow', None) != 1 or getattr(filters, 'StartRow', None) != 1):
+            return
+        ctx, scope = this.Context, _PRELOAD_SCOPE
+        org = int(ctx.CurrentOrganizationInfo.ID)
+        job = scope.get('retry_jobs', {}).get(org)
+        if not job:
+            return
+        _preload_validate_context(ctx, scope, org)
+        info = FormMetaDataCache.GetCachedFormMetaData(ctx, 'MFDZ_CostRestoreFilter').BusinessInfo
+        custom = filters.FilterParameter.CustomFilter
+        ids = dict((key, _base_id(info, custom, key)) for key in
+                   ('FACCTGSYSTEMID','FACCTGORGID','FACCTPOLICYID','FCurrencyID'))
+        first = int(_value(info, custom, 'FYear')) * 100 + int(_value(info, custom, 'FPeriod'))
+        last = int(_value(info, custom, 'FENDYEAR')) * 100 + int(_value(info, custom, 'FEndPeriod'))
+        if (first != last or first not in scope['periods'][org] or int(ids['FACCTGORGID']) != org
+                or int(ids['FACCTGSYSTEMID']) != scope['system'] or int(ids['FACCTPOLICYID']) != scope['policy']
+                or int(ids['FCurrencyID']) != scope['currency']):
+            return
+        values = dict(dc=ctx.DBId, uid=ctx.UserId, job=job, org=org, parent=first)
+        candidates = _preload_sql(ctx, """SELECT TOP 1 e.FMONTH FROM dbo.MFDZ_CR_Preload e
+JOIN dbo.MFDZ_CR_Preload w ON w.FJOB=e.FJOB AND w.FORGID=e.FORGID
+AND w.FUSERID=e.FUSERID AND w.FDC=e.FDC
+WHERE e.FDC=@dc AND e.FORGID=@org AND e.FUSERID=@uid AND e.FJOB=@job
+AND w.FMONTH=@parent AND w.FSTATE='W' AND w.FNOTE='working'
+AND e.FSTATE='E' AND e.FNOTE NOT LIKE 'retry-1 %' ORDER BY e.FMONTH""", values)
+        if not candidates:
+            return
+        month = int(candidates[0]['fmonth'])
+        if month == first or month not in scope['periods'][org]:
+            return
+        _preload_acl(ctx, org)
+        if month not in _preload_closed(ctx, scope, org):
+            return
+        values['month'] = month
+        where = """ WHERE FDC=@dc AND FUSERID=@uid AND FORGID=@org AND FJOB=@job AND FMONTH=@month"""
+        claimed = _preload_sql(ctx, """UPDATE dbo.MFDZ_CR_Preload SET FSTATE='W',FNOTE=N'retry-1 working',
+FBEGUN=SYSUTCDATETIME(),FENDED=NULL""" + where + """ AND FSTATE='E' AND FNOTE NOT LIKE 'retry-1 %'
+AND EXISTS(SELECT 1 FROM dbo.MFDZ_CR_Preload WHERE FJOB=@job AND FMONTH=@parent
+AND FSTATE='W' AND FNOTE='working')""", values, True)
+        if int(claimed) != 1:
+            return
+        phase = ['start']
+        where += " AND FSTATE='W' AND FNOTE='retry-1 working'"
+        try:
+            timer = Stopwatch.StartNew()
+            worker = ctx.Clone()
+            _preload_validate_context(worker, scope, org)
+            proof = _preload_month(worker, ids, month, phase)
+            values.update(proof)
+            values['millis'] = timer.ElapsedMilliseconds
+            _preload_sql(ctx, """UPDATE dbo.MFDZ_CR_Preload SET FSTATE='D',FENDED=SYSUTCDATETIME(),
+FRESULTID=@result,FROWS=@rows,FTRACES=@traces,FQUERIES=@queries,FMILLIS=@millis,
+FNOTE=N'archive-hit, replay=0'""" + where, values, True)
+        except Exception as error:
+            values['note'] = 'retry-1 ' + _preload_diagnostic(error, phase[0])
+            _preload_sql(ctx, """UPDATE dbo.MFDZ_CR_Preload SET FSTATE='E',FENDED=SYSUTCDATETIME(),
+FNOTE=@note""" + where, values, True)
+    except Exception:
+        # A recovery failure must not invalidate the parent's verified result.
+        return
+
+
 def _preload_worker(ctx, ids, job, periods, cancel):
     org = int(ids['FACCTGORGID'])
     phase, failures = ['start'], 0

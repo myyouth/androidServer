@@ -101,6 +101,49 @@ class MonthTests(TestCase):
         with self.assertRaises(ValueError):
             build.render(self.source + self.source, self.scope)
 
+    def test_recovery_only_for_an_active_worker_and_previous_failure(self):
+        self.scope['retry_jobs'] = {22:'job'}
+        worker.HttpContext = Obj(Current=object())
+        worker.this = Obj(Context=self.ctx)
+        worker._base_id = lambda info, data, key: 22 if key == 'FACCTGORGID' else 1
+        worker._value = lambda info, data, key: 2024 if 'YEAR' in key.upper() else 3
+        worker.FormMetaDataCache = Obj(GetCachedFormMetaData=lambda *a: Obj(BusinessInfo=object()))
+        worker._preload_acl = lambda *a: None
+        worker._preload_closed = lambda *a: self.scope['periods'][22]
+        worker.Stopwatch = Obj(StartNew=lambda:Obj(ElapsedMilliseconds=99))
+        self.ctx.Clone = lambda: self.ctx
+        queries, months = [], []
+        claim = [0]
+        def sql(ctx, query, data, write=False):
+            queries.append(query)
+            self.assertEqual((data['job'],data['uid'],data['org'],data['parent']), ('job',8,22,202403))
+            if not write:
+                self.assertIn("w.FSTATE='W'", query)
+                self.assertIn("e.FSTATE='E'", query)
+                return [dict(fmonth='202401')]
+            if "SET FSTATE='W'" in query:
+                self.assertIn("FNOTE NOT LIKE 'retry-1 %'",query)
+                self.assertIn("FNOTE='working'",query)
+                return claim[0]
+            self.assertIn("FNOTE='retry-1 working'",query)
+            return 1
+        worker._preload_sql = sql
+        worker._preload_month = lambda ctx, ids, p, phases: months.append(p) or dict(result='verified')
+        params = Obj(StartRow=1, EndRow=1, FilterParameter=Obj(CustomFilter=object()))
+        progress = Obj(result_stats=self.stats)
+        worker._preload_recover(params, progress)
+        worker.HttpContext.Current = None
+        worker._preload_recover(params, Obj(result_stats={}))
+        worker._preload_recover(Obj(StartRow=1,EndRow=100), progress)
+        self.assertEqual(queries, [])
+        worker._preload_recover(params, progress)
+        self.assertEqual(len(queries), 2)
+        self.assertEqual(months, [])
+        claim[0] = 1
+        worker._preload_recover(params, progress)
+        self.assertEqual(months, [202401])
+        self.assertIn("SET FSTATE='D'", queries[-1])
+
     def test_maintenance_field_is_transient_and_restoration_detects_edits(self):
         with TemporaryDirectory() as temp:
             backup = Path(temp) / 'backup'

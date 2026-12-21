@@ -28,6 +28,13 @@ def render(source, scope):
             raise ValueError('Incorrect org or period')
     original=_hook(source,'GetReportHeaders(filters)','_preload_headers()')
     original=_hook(original,'BuilderReportSqlAndTempTable(filters, tableName)','_preload_status(filters, tableName)')
+    if scope.get('retry_jobs'):
+        if not set(scope['retry_jobs']).issubset(scope['periods']):
+            raise ValueError('Unlisted retry organization')
+        line='        _build_report(filters, tableName, mark)\n'
+        if original.count(line)!=1:
+            raise ValueError('Missing normal worker call site')
+        original=original.replace(line,line+'        _preload_recover(filters, mark)\n')
     result=original+'\n_PRELOAD_SCOPE = '+ascii(scope)+'\n'+Path(__file__).with_name('preload_worker.py').read_text()
     compile(result,'<monthly backfill>','exec')
     return result
