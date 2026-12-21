@@ -82,7 +82,7 @@
 
 
  def result_period(value):
-@@ -56,3 +55,93 @@
+@@ -56,3 +55,141 @@
          if decimal(row['FOPEN' + suffix]) + decimal(row['FIN' + suffix]) - decimal(row['FOUT' + suffix]) != decimal(row['FCLOSE' + suffix]):
              return False
      return True
@@ -115,6 +115,52 @@
 +            and account[1] in [int(v) for v in stock[0]['allowed_orgs']])
 +
 +
++def _archive_timestamp(value):
++    """Map the BOS worker's yyyy/M/d H:mm:ss to the web client's timestamp."""
++    if not value or not hasattr(value, 'split') or '/' not in value:
++        return value
++    try:
++        date, clock = value.split(' ')
++        y, m, d = date.split('/')
++        h, minute, second = clock.split(':')
++        if (len(y) != 4 or len(minute) != 2 or len(second) != 2 or
++                not all(1 <= len(s) <= 2 for s in (m, d, h)) or
++                any(c not in '0123456789' for c in y + m + d + h + minute + second)):
++            return value
++        year, month, day, hour, mm, ss = [int(s) for s in (y, m, d, h, minute, second)]
++        leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
++        days = [31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
++        if (year < 1 or not 1 <= month <= 12 or not 1 <= day <= days[month - 1]
++                or hour > 23 or mm > 59 or ss > 59):
++            return value
++        return '%04d-%02d-%02d %02d:%02d:%02d' % (year, month, day, hour, mm, ss)
++    except (ValueError, TypeError):
++        return value
++
++
++def _archive_dates(record):
++    # Convert only known DateTime fields. Never parse a name, ID, grant,
++    # request, or a timestamp with an unrecognized format or precision.
++    keys = {'batches': ('facctgstartdate', 'facctgenddate', 'finventoryacctsdate',
++                        'finventoryacctedate', 'finestimatedate', 'fchckoutdate'),
++            'cost_runs': ('fstarttime', 'fendtime'),
++            'organizations': ('fmodifydate',), 'currencies': ('fmodifydate',)}
++    value = dict(record)
++    for group, columns in keys.items():
++        if group not in record:
++            continue
++        rows = []
++        for row in record[group]:
++            if isinstance(row, dict):
++                row = dict(row)
++                for key in columns:
++                    if key in row:
++                        row[key] = _archive_timestamp(row[key])
++            rows.append(row)
++        value[group] = rows
++    return value
++
++
 +def result_archive_same(previous, current):
 +    """Compare accounting runs, source models and grants for a frozen report.
 +
@@ -131,7 +177,9 @@
 +        value['metadata'] = [row for row in checkpoint['metadata']
 +                             if row['fid'].lower() != 'mfdz_costrestorefilter']
 +        return value
-+    return result_checkpoint_same(normalized(previous), normalized(current))
++    old, new = normalized(previous), normalized(current)
++    return (result_checkpoint_same(old, new) or
++            result_checkpoint_same(_archive_dates(old), _archive_dates(new)))
 +
 +
 +def result_archive_extension_change(previous, current, accesses):

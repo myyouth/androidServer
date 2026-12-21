@@ -151,6 +151,30 @@ class ArchiveTests(unittest.TestCase):
             self.assertFalse(result_cache.result_archive_same(self.old, dict(self.current, **{field: value})), field)
         self.assertFalse(result_cache.result_archive_same(self.old, None))
 
+    def test_background_and_interactive_timestamps(self):
+        iso = '2024-02-29 08:07:06'
+        worker = '2024/2/29 8:07:06'
+        for section, key in [('batches', 'fchckoutdate'), ('cost_runs', 'fendtime'),
+                             ('currencies', 'fmodifydate'), ('organizations', 'fmodifydate')]:
+            self.old.setdefault(section, [{}])[0][key] = iso
+            self.current.setdefault(section, [{}])[0][key] = worker
+        baseline = copy.deepcopy(self.old)
+        self.assertTrue(self.read())
+        self.assertEqual(self.calls, ['archive'])
+        self.assertTrue(result_cache.result_archive_same(self.current, self.old))
+        self.assertEqual(self.old, baseline)
+        for changed in ['2024/2/29 8:07:07', '2024/2/29 8:07:06.001', '2024/2/29 8:07:06Z', '',
+                        '02/29/2024 08:07:06', '2024/2/28 8:07:06', '2024/2/29 8:07:06 ']:
+            other = copy.deepcopy(self.current)
+            other['batches'][0]['fchckoutdate'] = changed
+            self.assertFalse(result_cache.result_archive_same(self.old, other))
+        for other in ['2023/2/29 0:00:00', '2024/1/32 0:00:00', '2024/1/1 24:00:00', '2024/1/1 0:60:00']:
+            self.assertEqual(result_cache._archive_timestamp(other), other)
+        self.assertFalse(result_cache.result_archive_same(self.old, dict(self.current, roles=[])))
+        self.old['organizations'][0]['fname'] = iso
+        self.current['organizations'][0]['fname'] = worker
+        self.assertFalse(result_cache.result_archive_same(self.old, self.current))
+
     def test_legacy_checkpoint_still_scopes_grants(self):
         old = dict(self.old, grants=[dict(fobjecttypeid='stock', view='yes'), dict(fobjecttypeid='irrelevant')])
         current = dict(self.current, dependency_scope=dict(metadata=['stock','mfdz_costrestorefilter'], permissions=['stock']),
